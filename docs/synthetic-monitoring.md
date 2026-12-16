@@ -15,9 +15,28 @@ For the full authorized path, additionally set `SYNTHETIC_MODE=authorized` and `
 
 ## Failure, retry, and alerting
 
-HTTP 408, 425, 429, and 5xx responses retry up to three attempts with exponential backoff. Validation and authorization failures do not retry. The journey stops at the first failed step, exits non-zero, and identifies that step. Alert after two consecutive failed runs to avoid paging on a single transient response; use step status/code to route browse failures to the marketplace/API owner and challenge/unlock failures to the auth/unlock owner.
+HTTP 408, 425, 429, and 5xx responses retry up to three attempts with exponential backoff. Validation and authorization failures do not retry. The journey stops at the first failed step and identifies that step. Alerts fire after two consecutive failed runs of the same mode, so one transient response never pages; browse failures route to the marketplace/API owner and challenge/unlock failures to the auth/unlock owner.
 
 `authorization-probe` succeeds only when an intentionally invalid signature receives `401 INVALID_SIGNATURE`; a 2xx is a critical authorization-boundary failure. `authorized` succeeds only on a 2xx unlock response from the pre-entitled fixture.
+
+## Alert policy (#1154)
+
+Consecutive-failure counting lives in `server/src/services/syntheticAlertPolicy.ts` and is persisted by `server/src/services/syntheticAlertStateStore.ts`, because the runner is a cron job with no memory between invocations.
+
+- The runner loads `<SYNTHETIC_ALERT_STATE_FILE>`, defaults to `.synthetic-monitor-state.json` in the working directory, then records the run and writes the state back through a temp file and atomic rename.
+- `SYNTHETIC_ALERT_THRESHOLD` sets the consecutive-failure count, default `2`. Invalid values exit `2` like the other configuration errors.
+- One `incident_opened` event is emitted when the threshold is crossed, carrying the owner, failed step, correlation id, and opening time. Later failures while the incident is open increment the counter and emit nothing (no alert storm).
+- One `incident_resolved` event is emitted on the first successful run of the same mode, with the resolution time and incident duration. A single success re-arms the threshold, so the next page needs a fresh run of failures.
+- Incident state is keyed per mode. A passing `authorization-probe` never clears an `authorized` incident: the probe only proves the boundary rejects bad signatures, not that real buyers can unlock.
+- Exit code stays `0` for a sub-threshold failure so cron does not page on one blip; the failure is still visible in the result payload. It becomes `1` only while an incident is open, and `2` on configuration errors.
+
+## Alert edge cases and recovery
+
+- Corrupt or unreadable state file: the file is moved to `<path>.corrupt`, the tracker starts clean, and `synthetic_alert_state_discarded` is printed. Paging resumes only after a fresh threshold crossing, which under-alerts rather than spamming.
+- Threshold change: a snapshot written under a different threshold is discarded for the same reason, and the count restarts.
+- Monitor crash or DNS timeout before a result exists: nothing is recorded, so the failure count is unchanged. The next scheduled run is the retry; a crash loop surfaces through the scheduler's own exit-code monitoring.
+- Overlapping cron entries: keep a single scheduler. Two runners share one state file and each success/failure pair would double-count; the atomic rename prevents corruption but not double counting.
+- Rollback: delete the state file to clear all incidents (a fresh start under-alerts rather than repeating pages), or stop the scheduler to silence the monitor entirely. No application change is needed.
 
 ## Recovery and rollback
 
